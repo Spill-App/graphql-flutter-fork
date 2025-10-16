@@ -26,11 +26,19 @@ class GraphQLClient implements GraphQLDataProxy {
     required this.cache,
     DefaultPolicies? defaultPolicies,
     bool alwaysRebroadcast = false,
+    DeepEqualsFn? deepEquals,
+    AsyncDeepEqualsFn? asyncDeepEquals,
+    bool deduplicatePollers = false,
+    Duration? queryRequestTimeout = const Duration(seconds: 5),
   })  : defaultPolicies = defaultPolicies ?? DefaultPolicies(),
         queryManager = QueryManager(
           link: link,
           cache: cache,
           alwaysRebroadcast: alwaysRebroadcast,
+          deepEquals: deepEquals,
+          asyncDeepEquals: asyncDeepEquals,
+          deduplicatePollers: deduplicatePollers,
+          requestTimeout: queryRequestTimeout,
         );
 
   /// The default [Policies] to set for each client action
@@ -45,16 +53,26 @@ class GraphQLClient implements GraphQLDataProxy {
   late final QueryManager queryManager;
 
   /// Create a copy of the client with the provided information.
-  GraphQLClient copyWith(
-      {Link? link,
-      GraphQLCache? cache,
-      DefaultPolicies? defaultPolicies,
-      bool? alwaysRebroadcast}) {
+  GraphQLClient copyWith({
+    Link? link,
+    GraphQLCache? cache,
+    DefaultPolicies? defaultPolicies,
+    bool? alwaysRebroadcast,
+    DeepEqualsFn? deepEquals,
+    AsyncDeepEqualsFn? asyncDeepEquals,
+    bool deduplicatePollers = false,
+    Duration? queryRequestTimeout,
+  }) {
     return GraphQLClient(
-        link: link ?? this.link,
-        cache: cache ?? this.cache,
-        defaultPolicies: defaultPolicies ?? this.defaultPolicies,
-        alwaysRebroadcast: alwaysRebroadcast ?? queryManager.alwaysRebroadcast);
+      link: link ?? this.link,
+      cache: cache ?? this.cache,
+      defaultPolicies: defaultPolicies ?? this.defaultPolicies,
+      alwaysRebroadcast: alwaysRebroadcast ?? queryManager.alwaysRebroadcast,
+      deepEquals: deepEquals,
+      asyncDeepEquals: asyncDeepEquals,
+      deduplicatePollers: deduplicatePollers,
+      queryRequestTimeout: queryRequestTimeout ?? queryManager.requestTimeout,
+    );
   }
 
   /// This registers a query in the [QueryManager] and returns an [ObservableQuery]
@@ -255,7 +273,7 @@ class GraphQLClient implements GraphQLDataProxy {
   /// pass through to [cache.writeQuery] and then rebroadcast any changes.
   void writeQuery(request, {required data, broadcast = true}) {
     cache.writeQuery(request, data: data, broadcast: broadcast);
-    queryManager.maybeRebroadcastQueries();
+    queryManager.maybeRebroadcastQueriesAsync().ignore();
   }
 
   /// pass through to [cache.writeFragment] and then rebroadcast any changes.
@@ -269,7 +287,7 @@ class GraphQLClient implements GraphQLDataProxy {
       broadcast: broadcast,
       data: data,
     );
-    queryManager.maybeRebroadcastQueries();
+    queryManager.maybeRebroadcastQueriesAsync();
   }
 
   /// Resets the contents of the store with [cache.store.reset()]
