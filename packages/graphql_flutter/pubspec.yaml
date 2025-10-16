@@ -15,7 +15,7 @@ dependencies:
   meta: ^1.15.0
   path_provider: ^2.1.5
   path: ^1.9.1
-  connectivity_plus: ^7.0.0
+  connectivity_plus: ^6.1.4
   hive_ce: ^2.13.2
   plugin_platform_interface: ^2.1.8
   flutter_hooks: '>=0.18.2 <0.22.0'
