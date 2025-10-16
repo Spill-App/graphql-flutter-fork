@@ -66,7 +66,9 @@ class _SubscriptionHook<TParsed> extends Hook<Stream<QueryResult<TParsed>>> {
 class _SubscriptionHookState<TParsed> extends HookState<Stream<QueryResult<TParsed>>, _SubscriptionHook<TParsed>> {
   late Stream<QueryResult<TParsed>> stream;
 
-  List<ConnectivityResult> _currentConnectivityResult = [ConnectivityResult.none];
+  List<ConnectivityResult> _currentConnectivityResult = [
+    ConnectivityResult.none
+  ];
   StreamSubscription<List<ConnectivityResult>>? _networkSubscription;
 
   void _initSubscription() {
@@ -106,7 +108,8 @@ class _SubscriptionHookState<TParsed> extends HookState<Stream<QueryResult<TPars
   Future<void> _onNetworkChange(List<ConnectivityResult> results) async {
     //if from offline to online
     if (_currentConnectivityResult.contains(ConnectivityResult.none) &&
-        (results.contains(ConnectivityResult.mobile) || results.contains(ConnectivityResult.wifi))) {
+        (results.contains(ConnectivityResult.mobile) ||
+            results.contains(ConnectivityResult.wifi))) {
       _currentConnectivityResult = List.from(results, growable: false);
 
       // android connectivitystate cannot be trusted
