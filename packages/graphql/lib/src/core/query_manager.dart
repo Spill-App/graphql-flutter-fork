@@ -1,6 +1,5 @@
 import 'dart:async';
 
-import 'package:graphql/src/utilities/helpers.dart';
 import 'package:graphql/src/utilities/response.dart';
 import 'package:meta/meta.dart';
 import 'package:collection/collection.dart';
@@ -20,53 +19,25 @@ import 'package:graphql/src/scheduler/scheduler.dart';
 
 import 'package:graphql/src/core/_query_write_handling.dart';
 
-typedef DeepEqualsFn = bool Function(dynamic a, dynamic b);
-typedef AsyncDeepEqualsFn = Future<bool> Function(dynamic a, dynamic b);
-
-/// The equality function used for comparing cached and new data
-/// in synchronous contexts like operator overrides or custom logic.
-///
-/// You can alternatively provide [optimizedDeepEquals] for a faster
-/// equality check, or provide your own via the [GqlClient] constructor.
-DeepEqualsFn gqlDeepEquals = const DeepCollectionEquality().equals;
-
-/// The async equality function used for comparing cached and new data
-/// during asynchronous operations like rebroadcast checks.
-///
-/// Can be provided via the constructor for custom or isolate-based comparison logic.
-AsyncDeepEqualsFn gqlAsyncDeepEquals =
-    (dynamic a, dynamic b) async => gqlDeepEquals(a, b);
+bool Function(dynamic a, dynamic b) _deepEquals =
+    const DeepCollectionEquality().equals;
 
 class QueryManager {
   QueryManager({
     required this.link,
     required this.cache,
     this.alwaysRebroadcast = false,
-    DeepEqualsFn? deepEquals,
-    AsyncDeepEqualsFn? asyncDeepEquals,
-    bool deduplicatePollers = false,
-    this.requestTimeout = const Duration(seconds: 5),
   }) {
     scheduler = QueryScheduler(
       queryManager: this,
-      deduplicatePollers: deduplicatePollers,
     );
-    if (deepEquals != null) {
-      gqlDeepEquals = deepEquals;
-    }
-    if (asyncDeepEquals != null) {
-      gqlAsyncDeepEquals = asyncDeepEquals;
-    }
   }
 
   final Link link;
   final GraphQLCache cache;
 
-  /// Whether to skip deep equality checks in [maybeRebroadcastQueriesAsync]
+  /// Whether to skip deep equality checks in [maybeRebroadcastQueries]
   final bool alwaysRebroadcast;
-
-  /// The timeout for resolving a query
-  final Duration? requestTimeout;
 
   QueryScheduler? scheduler;
   static final _oneOffOpId = '0';
@@ -167,7 +138,7 @@ class QueryManager {
             )),
           ))
           .map((QueryResult<TParsed> queryResult) {
-            maybeRebroadcastQueriesAsync();
+            maybeRebroadcastQueries();
             return queryResult;
           });
     } catch (ex, trace) {
@@ -183,19 +154,19 @@ class QueryManager {
 
   Future<QueryResult<TParsed>> query<TParsed>(
       QueryOptions<TParsed> options) async {
-    final results = await fetchQueryAsMultiSourceResult(_oneOffOpId, options);
+    final results = fetchQueryAsMultiSourceResult(_oneOffOpId, options);
     final eagerResult = results.eagerResult;
     final networkResult = results.networkResult;
     if (options.fetchPolicy != FetchPolicy.cacheAndNetwork ||
         eagerResult.isLoading) {
       final result = networkResult ?? eagerResult;
       await result;
-      maybeRebroadcastQueriesAsync();
+      maybeRebroadcastQueries();
       return result;
     }
-    maybeRebroadcastQueriesAsync();
+    maybeRebroadcastQueries();
     if (networkResult is Future<QueryResult<TParsed>>) {
-      networkResult.then((value) => maybeRebroadcastQueriesAsync());
+      networkResult.then((value) => maybeRebroadcastQueries());
     }
     return eagerResult;
   }
@@ -218,7 +189,7 @@ class QueryManager {
     }
 
     /// wait until callbacks complete to rebroadcast
-    maybeRebroadcastQueriesAsync();
+    maybeRebroadcastQueries();
 
     return result;
   }
@@ -273,16 +244,7 @@ class QueryManager {
 
     try {
       // execute the request through the provided link(s)
-      Stream<Response> responseStream = link.request(request);
-
-      // Resolve the request timeout by first checking the options of this specific request,
-      // then the manager level requestTimeout.
-      // Only apply the timeout if it is non-null.
-      final timeout = options.queryRequestTimeout ?? this.requestTimeout;
-      if (timeout case final Duration timeout) {
-        responseStream = responseStream.timeout(timeout);
-      }
-      response = await responseStream.first;
+      response = await link.request(request).first;
 
       queryResult = mapFetchResultToQueryResult(
         response,
@@ -348,26 +310,14 @@ class QueryManager {
       // we attempt to resolve the from the cache
       if (shouldRespondEagerlyFromCache(options.fetchPolicy) &&
           !queryResult.isOptimistic) {
-        final latestResult = _getQueryResultByRequest<TParsed>(request);
-        if (latestResult != null && latestResult.data != null) {
-          // we have a result already cached + deserialized for this request
-          // so we reuse it.
-          // latest result won't be for loading, it must contain data
-          queryResult = latestResult.copyWith(
+        final data = cache.readQuery(request, optimistic: false);
+        // we only push an eager query with data
+        if (data != null) {
+          queryResult = QueryResult(
+            options: options,
+            data: data,
             source: QueryResultSource.cache,
           );
-        } else {
-          // otherwise, we try to find the query in cache (which will require
-          // deserialization)
-          final data = cache.readQuery(request, optimistic: false);
-          // we only push an eager query with data
-          if (data != null) {
-            queryResult = QueryResult(
-              options: options,
-              data: data,
-              source: QueryResultSource.cache,
-            );
-          }
         }
 
         if (options.fetchPolicy == FetchPolicy.cacheOnly &&
@@ -407,18 +357,6 @@ class QueryManager {
     return queryResult;
   }
 
-  /// If a request already has a result associated with it in cache (as
-  /// determined by [ObservableQuery.latestResult]), we can return it without
-  /// needing to denormalize + parse again.
-  QueryResult<TParsed>? _getQueryResultByRequest<TParsed>(Request request) {
-    for (final query in queries.values) {
-      if (query.options.asRequest == request) {
-        return query.latestResult as QueryResult<TParsed>?;
-      }
-    }
-    return null;
-  }
-
   /// Refetch the [ObservableQuery] referenced by [queryId],
   /// overriding any present non-network-only [FetchPolicy].
   Future<QueryResult<TParsed>?> refetchQuery<TParsed>(String queryId) {
@@ -436,20 +374,19 @@ class QueryManager {
   @experimental
   Future<List<QueryResult<Object?>?>> refetchSafeQueries() async {
     rebroadcastLocked = true;
-    final queriesSnapshot = List.of(queries.values);
     final results = await Future.wait(
-      queriesSnapshot.where((q) => q.isRefetchSafe).map((q) => q.refetch()),
+      queries.values.where((q) => q.isRefetchSafe).map((q) => q.refetch()),
     );
     rebroadcastLocked = false;
-    maybeRebroadcastQueriesAsync();
+    maybeRebroadcastQueries();
     return results;
   }
 
-  ObservableQuery<TParsed>? getQuery<TParsed>(final String? queryId) {
-    if (!queries.containsKey(queryId) || queryId == null) {
+  ObservableQuery<TParsed>? getQuery<TParsed>(String? queryId) {
+    if (!queries.containsKey(queryId)) {
       return null;
     }
-    final query = queries[queryId];
+    final query = queries[queryId!];
     if (query is ObservableQuery<TParsed>) {
       return query;
     }
@@ -458,23 +395,22 @@ class QueryManager {
 
   /// Add a result to the [ObservableQuery] specified by `queryId`, if it exists.
   ///
-  /// Will [maybeRebroadcastQueriesAsync] from [ObservableQuery.addResult] if the [cache] has flagged the need to.
+  /// Will [maybeRebroadcastQueries] from [ObservableQuery.addResult] if the [cache] has flagged the need to.
   ///
   /// Queries are registered via [setQuery] and [watchQuery]
   void addQueryResult<TParsed>(
     Request request,
     String? queryId,
-    QueryResult<TParsed> queryResult, {
-    bool fromRebroadcast = false,
-  }) {
+    QueryResult<TParsed> queryResult,
+  ) {
     final observableQuery = getQuery<TParsed>(queryId);
 
     if (observableQuery != null && !observableQuery.controller.isClosed) {
-      observableQuery.addResult(queryResult, fromRebroadcast: fromRebroadcast);
+      observableQuery.addResult(queryResult);
     }
   }
 
-  /// Create an optimistic result for the query specified by `queryId`, if it exists
+  /// Create an optimstic result for the query specified by `queryId`, if it exists
   QueryResult<TParsed> _getOptimisticQueryResult<TParsed>(
     Request request, {
     required String queryId,
@@ -518,86 +454,48 @@ class QueryManager {
   /// **Note on internal implementation details**:
   /// There is sometimes confusion on when this is called, but rebroadcasts are requested
   /// from every [addQueryResult] where `result.isNotLoading` as an [OnData] callback from [ObservableQuery].
-  Future<bool> maybeRebroadcastQueriesAsync({
+  bool maybeRebroadcastQueries({
     ObservableQuery<Object?>? exclude,
     bool force = false,
-  }) async {
+  }) {
     if (rebroadcastLocked && !force) {
       return false;
     }
 
-    final shouldBroadcast = cache.shouldBroadcast(claimExecution: true);
+    final shouldBroadast = cache.shouldBroadcast(claimExecution: true);
 
-    if (!shouldBroadcast && !force) {
+    if (!shouldBroadast && !force) {
       return false;
     }
 
-    // If two ObservableQueries are backed by the same [Request], we only need
-    // to [readQuery] for it once.
-    final Map<Request, QueryResult<Object?>> diffQueryResultCache = {};
-    final Map<Request, bool> ignoreQueryResults = {};
-
-    final List<ObservableQuery<Object?>> queriesSnapshot =
-        List.of(queries.values);
-
-    for (final query in queriesSnapshot) {
-      final Request request = query.options.asRequest;
-      final cachedQueryResult = diffQueryResultCache[request];
-      if (query == exclude || !query.isRebroadcastSafe) {
-        continue;
-      }
-      if (cachedQueryResult != null) {
-        // We've already done the diff and denormalized, emit to the observable
-        addQueryResult(
-          request,
-          query.queryId,
-          cachedQueryResult,
-          fromRebroadcast: true,
-        );
-      } else if (ignoreQueryResults.containsKey(request)) {
-        // We've already seen this one and don't need to notify
-        continue;
-      } else {
-        // We haven't seen this one yet, denormalize from cache and diff
+    for (var query in queries.values) {
+      if (query != exclude && query.isRebroadcastSafe) {
         final cachedData = cache.readQuery(
           query.options.asRequest,
           optimistic: query.options.policies.mergeOptimisticData,
         );
-        if (await _cachedDataHasChangedForAsync(query, cachedData)) {
-          // The data has changed
-          final queryResult = QueryResult(
-            data: cachedData,
-            options: query.options,
-            source: QueryResultSource.cache,
-          );
-          diffQueryResultCache[request] = queryResult;
-          addQueryResult(
-            request,
-            query.queryId,
-            queryResult,
+        if (_cachedDataHasChangedFor(query, cachedData)) {
+          query.addResult(
+            mapFetchResultToQueryResult(
+              Response(data: cachedData, response: {}),
+              query.options,
+              source: QueryResultSource.cache,
+            ),
             fromRebroadcast: true,
           );
-        } else {
-          ignoreQueryResults[request] = true;
         }
       }
     }
     return true;
   }
 
-  Future<bool> _cachedDataHasChangedForAsync(
+  bool _cachedDataHasChangedFor(
     ObservableQuery<Object?> query,
     Map<String, dynamic>? cachedData,
-  ) async {
-    if (cachedData == null || query.latestResult == null) return false;
-    if (alwaysRebroadcast) return true;
-
-    final isEqual = await gqlAsyncDeepEquals(
-      query.latestResult!.data,
-      cachedData,
-    );
-    return !isEqual;
-  }
+  ) =>
+      cachedData != null &&
+      query.latestResult != null &&
+      (alwaysRebroadcast || !_deepEquals(query.latestResult!.data, cachedData));
 
   void setQuery(ObservableQuery<Object?> observableQuery) {
     queries[observableQuery.queryId] = observableQuery;

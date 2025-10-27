@@ -307,7 +307,9 @@ class DefaultPolicies {
   bool operator ==(Object o) =>
       identical(this, o) ||
       (o is DefaultPolicies &&
-          gqlDeepEquals(
+          const ListEquality<Object?>(
+            DeepCollectionEquality(),
+          ).equals(
             o._getChildren(),
             _getChildren(),
           ));
